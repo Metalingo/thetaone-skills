@@ -177,6 +177,16 @@ function gitOutput(cwd, args, okStatuses = [0]) {
 const DIFF = ["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
 const splitNul = text => text.split("\0").filter(Boolean);
 
+// The commit at HEAD, or the branch name when the branch has no commits yet.
+function headState(root) {
+  const head = git(root, ["rev-parse", "HEAD"]);
+  if (head.status === 0) return head.stdout;
+  // A corrupt or unreadable ref prints the same message as an unborn branch, but fails symbolic-ref too.
+  const branch = git(root, ["symbolic-ref", "HEAD"]);
+  if (head.status === 128 && head.stderr.includes("ambiguous argument 'HEAD'") && branch.status === 0) return `unborn ${branch.stdout}`;
+  throw new ConfigError(`Cannot check the working tree: git rev-parse HEAD failed: ${head.error?.message || head.stderr.trim() || `exit ${head.status}`}`);
+}
+
 // Snapshot HEAD, the index, and every changed or untracked path. Ignored files are not covered.
 // Returns null only outside a repository. Any other Git failure throws, so an unchecked run cannot pass.
 function treeState(cwd) {
@@ -188,7 +198,7 @@ function treeState(cwd) {
   }
   const root = top.stdout.trim();
   const state = new Map([
-    ["HEAD", git(root, ["rev-parse", "HEAD"]).stdout],
+    ["HEAD", headState(root)],
     ["index", createHash("sha256").update(gitOutput(root, [...DIFF, "--cached"])).digest("hex")],
   ]);
   for (const entry of splitNul(gitOutput(root, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]))) {

@@ -207,6 +207,38 @@ test("a Git failure before the run stops plan and review without starting the CL
   for (const role of ["plan", "review"]) expect(attempt(role).json).toMatchObject({ ok: true, treeUnchanged: null }); // A plain directory.
 });
 
+test("a HEAD failure stops the run, but a repository without commits works", () => {
+  const marker = join(home, "cli-started");
+  const ok = claudeJson({ is_error: false, result: "ok", modelUsage: { "claude-a-1": {} } });
+  fake(join(bin, "claude"), "9.0.0", `touch ${marker}; ${ok}`);
+  const attempt = (role: string) => run([role, "--provider", "claude", "--model", "claude-a-1", "--prompt", "x"]);
+  const failsClosed = (message: string) => {
+    for (const role of ["plan", "review"]) {
+      const { status, json } = attempt(role);
+      expect(status).toBe(2);
+      expect(json).toMatchObject({ ok: false, role, error: { type: "config_error" } });
+      expect(json.error.message).toContain(message);
+    }
+    expect(existsSync(marker)).toBe(false);
+  };
+  // Fail one Git subcommand at a time and pass the others to the real Git.
+  for (const [pattern, message] of [["*' rev-parse HEAD '", "git rev-parse HEAD failed: fatal: stub"], ["*' diff '*", "fatal: stub"], ["*' status '*", "fatal: stub"]]) {
+    writeFileSync(join(bin, "git"), `#!/bin/sh\ncase " $* " in ${pattern}) echo "fatal: stub" >&2; exit 128;; esac\nexec /usr/bin/git "$@"\n`, { mode: 0o755 });
+    failsClosed(message);
+  }
+  rmSync(join(bin, "git"));
+  const ref = join(repo, ".git", spawnSync("git", ["symbolic-ref", "HEAD"], { cwd: repo, encoding: "utf8" }).stdout.trim());
+  writeFileSync(ref, "garbage\n"); // Git words this like a branch without commits.
+  failsClosed("ambiguous argument 'HEAD'");
+
+  rmSync(join(repo, ".git"), { recursive: true });
+  sh(["init", "-q"]);
+  for (const role of ["plan", "review"]) expect(attempt(role).json).toMatchObject({ ok: true, treeUnchanged: true, changedPaths: [] });
+  // The first commit during a run is still a change to HEAD.
+  fake(join(bin, "claude"), "9.0.0", `${ok}; git add a.txt; git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false commit -qm first`);
+  expect(attempt("plan").json.error).toMatchObject({ type: "working_tree_changed", message: expect.stringContaining("HEAD") });
+}, 20_000);
+
 test("errors after resolution name the role, provider, and model", () => {
   const { status, json } = run(["worker", "--model", "claude-a-1", "--prompt", "x"], { TTO_CLAUDE_BIN: join(bin, "missing") });
   expect(status).toBe(2);
