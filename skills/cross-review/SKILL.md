@@ -32,6 +32,8 @@ node <skill-dir>/scripts/tto-agent.mjs review --cwd <repository> --prompt-file <
 - For a design proposal, omit `--diff` and put the full proposal in the prompt file.
 - A Codex reviewer can read the repository in a read-only sandbox. A Claude reviewer has no tools and sees only the prompt, so include the surrounding code it needs.
 
+While the review runs, the helper writes short progress lines to stderr, such as the session start, a Codex reviewer's commands, and the outcome. Stdout holds only the final JSON object, so capture the streams separately, in files outside the repository, and do not use `2>&1`. During a long review, relay the latest line and the elapsed time about every 60–90 seconds without interrupting it. A Claude reviewer has no tools, so silence between its start and end is normal. Pass `--quiet` (or `--no-progress`) to omit these lines. Redaction in them is best effort: before you relay a line, replace any remaining secret, token, credential, cookie, or signed URL with `[REDACTED]`, as the reporting rules require.
+
 User and project settings, hooks, MCP servers, plugins, and Codex execpolicy rules are not loaded for `review`, so project instructions held there do not reach the reviewer. Limits remain: organization-managed settings and hooks still apply; a Codex reviewer can read files outside the repository that the user can read, and can use its built-in web search.
 
 Include these instructions in the prompt:

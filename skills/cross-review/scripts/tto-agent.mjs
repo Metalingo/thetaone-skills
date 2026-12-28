@@ -1,12 +1,14 @@
 #!/usr/bin/env node
-// Thin launcher for the Claude and Codex CLIs. Prints one JSON object to stdout.
+// Thin launcher for the Claude and Codex CLIs. Prints one JSON object to stdout and
+// short progress lines to stderr.
 // This file and models.json are duplicated in skills/orchestrate and skills/cross-review so
 // that each skill installs alone. Edit the orchestrate copy, then run `bun run sync`.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { accessSync, constants, existsSync, lstatSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join, posix, resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
@@ -19,7 +21,8 @@ const USAGE = `Usage:
   tto-agent.mjs review [--diff [--base REF] [--path PATHSPEC]...] [options]
 
 Options: --cwd DIR, --provider P, --model M, --timeout SECONDS,
-         --prompt TEXT | --prompt-file FILE | prompt on stdin
+         --prompt TEXT | --prompt-file FILE | prompt on stdin,
+         --quiet (or --no-progress) to omit the progress lines on stderr
 Overrides: flags > TTO_<ROLE>_PROVIDER / TTO_<ROLE>_MODEL > <project>/.tto/models.json
            > ~/.config/tto/models.json > bundled models.json
 Binaries:  TTO_CLAUDE_BIN / TTO_CODEX_BIN force one executable
@@ -233,6 +236,178 @@ function collectDiff(cwd, base, paths) {
   return { text, summary: { base: gitOutput(root, ["rev-parse", from]).trim(), paths: specs, untracked, omitted } };
 }
 
+// --- Output lines -----------------------------------------------------------
+
+const MAX_PROGRESS_LINE = 1 << 20;
+const MAX_EVENT_LINE = 64 << 20;
+const MAX_DIAGNOSTIC_TAIL = 64 << 10;
+
+// Splits output chunks into lines. Chunks need not end at line or character boundaries.
+// A line over the limit is discarded, not buffered; end() delivers a last line without a newline.
+function createLineReader(maxLength, onLine, onOversized = () => {}) {
+  const decoder = new StringDecoder("utf8");
+  let partial = "";
+  let skipping = false;
+  const append = text => {
+    if (skipping) return;
+    if (partial.length + text.length > maxLength) {
+      skipping = true;
+      partial = "";
+      onOversized();
+    } else partial += text;
+  };
+  const finish = () => {
+    const line = partial;
+    const complete = !skipping;
+    partial = "";
+    skipping = false;
+    if (complete && line.trim()) onLine(line);
+  };
+  const consume = text => {
+    let from = 0;
+    for (let at; (at = text.indexOf("\n", from)) >= 0; from = at + 1) {
+      append(text.slice(from, at));
+      finish();
+    }
+    append(text.slice(from));
+  };
+  return { write: chunk => consume(decoder.write(chunk)), end: () => { consume(decoder.end()); finish(); } };
+}
+
+function parseJson(text) {
+  try { return JSON.parse(text); } catch { return undefined; }
+}
+
+// Keeps only the final result event of a Claude run, not the transcript. Other events are dropped, because
+// they repeat every file and command output. Text that is not an event stays in a bounded tail for diagnosis.
+// Also accepts the single object or array that other output formats print.
+function createClaudeCollector() {
+  let response = null;
+  let raw = "";
+  let tail = "";
+  let truncated = false;
+  let oversized = false;
+  const accept = (parsed, text, allowUntyped) => {
+    const result = Array.isArray(parsed) ? parsed.findLast(event => event?.type === "result") : parsed;
+    if (result?.type !== "result" && !(allowUntyped && result && typeof result === "object" && !result.type)) return false;
+    response = result;
+    raw = text;
+    return true;
+  };
+  const reader = createLineReader(MAX_EVENT_LINE, line => {
+    const parsed = parseJson(line);
+    if (accept(parsed, line, false) || parsed?.type) return;
+    tail += tail ? `\n${line}` : line;
+    if (tail.length > MAX_DIAGNOSTIC_TAIL) {
+      tail = tail.slice(-MAX_DIAGNOSTIC_TAIL);
+      truncated = true;
+    }
+  }, () => { oversized = true; });
+  return {
+    write: reader.write,
+    end: () => {
+      reader.end();
+      if (!response && !truncated) accept(parseJson(tail), tail, true);
+    },
+    output: () => ({ response, raw: response ? raw : tail, oversized }),
+  };
+}
+
+// --- Progress ---------------------------------------------------------------
+
+const SECRET_NAME = "[\\w-]*(?:token|secret|passw(?:or)?d|api[_-]?key|access[_-]?key|private[_-]?key|credential|signature|cookie)[\\w-]*";
+const SECRET_VALUE = `(?:"[^"]*"?|'[^']*'?|[^\\s"'&;]+)`;
+const SECRETS = [
+  // These header values can hold several parts and quotes: redact to the closing quote of the argument, or else to the end.
+  [/(["'])((?:proxy-)?authorization|(?:set-)?cookie)\s*:(?:\\.|(?!\1).)*/gi, "$1$2: [REDACTED]"],
+  [/((?:authorization|cookies?)["']?\s*[:=])(?!\s*\[REDACTED\]).*/gi, "$1 [REDACTED]"],
+  [/(\s-b\s*)(?:"[^"]*=[^"]*"?|'[^']*=[^']*'?|[^\s"']+=\S+)/g, "$1[REDACTED]"], // curl -b "name=value; ..."
+  [/\b(bearer|basic)\s+[\w.~+/=-]{8,}/gi, "$1 [REDACTED]"],
+  [new RegExp(`(${SECRET_NAME}["']?\\s*[=:]\\s*)${SECRET_VALUE}`, "gi"), "$1[REDACTED]"],
+  [new RegExp(`(--${SECRET_NAME}\\s+)${SECRET_VALUE}`, "gi"), "$1[REDACTED]"],
+  [/(\s(?:-u|--user)[\s=]+)\S+:\S+/g, "$1[REDACTED]"],
+  [/(:\/\/)[^\s/@]+@/g, "$1[REDACTED]@"],
+  [/\b(?:sk-|gh[a-z]_|github_pat_|glpat-|xox[a-z]-|lin_api_|AKIA|eyJ)[\w.-]{8,}/g, "[REDACTED]"],
+];
+
+// One short line. Only the first line of a command is shown, because later lines can hold file
+// contents (heredocs). Redaction is best effort and runs before truncation.
+function brief(value, limit = 100) {
+  const [first, ...rest] = String(value ?? "").trim().split(/[\r\n]+/);
+  let text = first.slice(0, 2_000).replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, " ");
+  for (const [pattern, replacement] of SECRETS) text = text.replace(pattern, replacement);
+  const characters = [...text];
+  if (characters.length > limit) return `${characters.slice(0, limit - 1).join("")}…`;
+  return rest.length ? `${text} …` : text;
+}
+
+function claudeProgress(event, shorten) {
+  if (event.type === "system" && event.subtype === "init") return [`started (session ${brief(event.session_id).slice(0, 8)})`];
+  if (event.type !== "assistant" || !Array.isArray(event.message?.content)) return [];
+  return event.message.content.filter(block => block?.type === "tool_use").map(({ name, input }) => {
+    // Show only a command, path, or skill name. Search queries, task descriptions, and MCP inputs are free-form text.
+    const tool = brief(name);
+    if (tool.startsWith("mcp__")) return tool;
+    if (tool === "Bash") return `Bash: ${brief(input?.command)}`;
+    const detail = input?.file_path ?? input?.notebook_path ?? input?.path ?? input?.skill;
+    return typeof detail === "string" ? `${tool} ${brief(shorten(detail))}` : tool;
+  });
+}
+
+function codexProgress(event, shorten) {
+  const { type, item } = event;
+  if (type === "thread.started") return [`started (thread ${brief(event.thread_id).slice(0, 8)})`];
+  if (type === "turn.completed") return ["turn completed"];
+  if (type === "turn.failed") return [`turn failed: ${brief(event.error?.message)}`];
+  if (type === "error") return [`error event: ${brief(event.message)}`]; // Can be a transient retry.
+  const begun = type === "item.started";
+  if (!begun && type !== "item.completed") return [];
+  if (item?.type === "command_execution") {
+    const command = brief(String(item.command ?? "").replace(/^\S*\/(?:ba|z)?sh -l?c (["']?)([\s\S]*)\1$/, "$2"));
+    if (begun) return [`Command: ${command}`];
+    return item.exit_code ? [`Command failed (exit ${item.exit_code}): ${command}`] : [];
+  }
+  if (item?.type === "file_change" && !begun) {
+    const files = (item.changes ?? []).map(change => `${change.kind} ${shorten(String(change.path))}`).join(", ");
+    return [`File change${item.status === "failed" ? " failed" : ""}: ${brief(files)}`];
+  }
+  if (item?.type === "mcp_tool_call" && begun) return [`MCP ${brief(`${item.server}.${item.tool}`)}`];
+  if (item?.type === "web_search" && begun) return ["Web search"];
+  return [];
+}
+
+// Reports CLI output chunks as progress lines, and the outcome through finish().
+function createProgress(role, provider, model, cwd) {
+  process.stderr.on("error", () => {}); // A caller that closes stderr must not end the run.
+  const label = `${role}(${brief(model)})`;
+  let congested = false;
+  process.stderr.on("drain", () => { congested = false; });
+  const report = text => {
+    const time = new Date().toTimeString().slice(0, 8);
+    try { congested = !process.stderr.write(`[${time}] ${label} ${text}\n`); } catch { /* Progress is optional. */ }
+  };
+  const roots = [...new Set([cwd, realpathSync(cwd)])].map(root => join(root, "/"));
+  const shorten = path => {
+    const root = roots.find(prefix => path.startsWith(prefix));
+    return root ? path.slice(root.length) : path;
+  };
+  const describe = provider === "claude" ? claudeProgress : codexProgress;
+  let started = false;
+  const reader = createLineReader(MAX_PROGRESS_LINE, line => {
+    if (congested) return; // Skip lines that a slow reader would make this process queue.
+    try {
+      for (const text of describe(JSON.parse(line), shorten)) {
+        if (text.startsWith("started (")) {
+          if (started) continue; // Claude repeats its init event for later turns.
+          started = true;
+        }
+        if (!congested) report(text);
+      }
+    } catch { /* Not an event that this helper knows; the final parse decides the outcome. */ }
+  });
+  return { ...reader, finish: report };
+}
+
 // --- Invocation -------------------------------------------------------------
 
 function buildArgs(role, provider, model, resume, sessionId) {
@@ -246,7 +421,7 @@ function buildArgs(role, provider, model, resume, sessionId) {
       review: ["--tools", "", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence"],
     }[role];
     const session = resume ? ["--resume", resume] : sessionId ? ["--session-id", sessionId] : [];
-    return ["-p", "--output-format", "json", "--model", model, ...permissions, ...session];
+    return ["-p", "--output-format", "stream-json", "--verbose", "--model", model, ...permissions, ...session];
   }
   const permissions = {
     plan: ["--sandbox", "read-only"],
@@ -259,35 +434,38 @@ function buildArgs(role, provider, model, resume, sessionId) {
   return ["exec", ...permissions, "--json", "--model", model, ...(resume ? ["resume", resume, "-"] : ["-"])];
 }
 
-function execute(path, args, cwd, input, timeoutSeconds) {
+function execute(path, args, cwd, input, timeoutSeconds, consumers) {
   return new Promise(done => {
     // A separate process group lets a stop reach every descendant, not only the CLI itself.
     const child = spawn(path, args, { cwd, detached: true, stdio: ["pipe", "pipe", "pipe"] });
-    const chunks = { stdout: [], stderr: [] };
+    const stderr = [];
     let timedOut = false;
     let spawnError = null;
     let cancelled = null;
     let killTimer;
+    let closed = false;
     const killGroup = signal => {
       try { if (child.pid) process.kill(-child.pid, signal); } catch { /* The group has already exited. */ }
     };
     const stop = () => {
+      if (closed) return; // A late signal must not delay the exit or reach a reused process group.
       killGroup("SIGTERM");
       killTimer ??= setTimeout(() => killGroup("SIGKILL"), 5_000);
     };
     const timer = timeoutSeconds && setTimeout(() => { timedOut = true; stop(); }, timeoutSeconds * 1000);
     // Do not leave an unattended session running when the caller stops this helper.
     for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => { cancelled ??= signal; stop(); });
-    child.stdout.on("data", chunk => chunks.stdout.push(chunk));
-    child.stderr.on("data", chunk => chunks.stderr.push(chunk));
+    child.stdout.on("data", chunk => { for (const consumer of consumers) consumer.write(chunk); });
+    child.stderr.on("data", chunk => stderr.push(chunk));
     child.stdin.on("error", () => {}); // The child's exit status reports an early exit.
     child.on("error", error => { spawnError = error.message; });
     child.on("close", (exitCode, signal) => {
+      closed = true;
       clearTimeout(timer);
       clearTimeout(killTimer);
       if (killTimer) killGroup("SIGKILL"); // Descendants may outlive the CLI after closing its pipes.
-      const text = key => Buffer.concat(chunks[key]).toString("utf8");
-      done({ exitCode, signal, timedOut, cancelled, spawnError, stdout: text("stdout"), stderr: text("stderr") });
+      for (const consumer of consumers) consumer.end();
+      done({ exitCode, signal, timedOut, cancelled, spawnError, stderr: Buffer.concat(stderr).toString("utf8") });
     });
     child.stdin.end(input);
   });
@@ -299,35 +477,36 @@ function isSameModel(requested, reported) {
   return actual === wanted || (actual.startsWith(wanted) && /^-\d{8}$/.test(actual.slice(wanted.length)));
 }
 
-function parseClaude(run, model) {
-  let response = null;
-  try {
-    const parsed = JSON.parse(run.stdout);
-    response = Array.isArray(parsed) ? parsed.findLast(event => event?.type === "result") : parsed; // Verbose mode prints an array.
-  } catch { /* Reported below as a missing result. */ }
+function parseClaude(run, { response, raw, oversized }, model) {
   const reportedModels = Object.keys(response?.modelUsage ?? {});
   let failure = null;
   // `subtype` can be "success" on an API error, so it is not evidence of success.
   if (run.exitCode !== 0 || response?.is_error !== false) {
-    failure = { type: response ? "cli_error" : "no_result", message: response?.result || response?.errors?.join("\n") || run.stderr || run.stdout };
+    failure = { type: response ? "cli_error" : "no_result", message: response?.result || response?.errors?.join("\n") || run.stderr || raw || (oversized ? "The CLI printed a line over the size limit and no other result" : "The CLI returned no result") };
   } else if (/^claude-/.test(model) && !reportedModels.some(name => isSameModel(model, name))) {
     failure = { type: "model_mismatch", message: `Requested ${model}; the CLI reported ${reportedModels.join(", ") || "no model"}` };
   }
-  return { id: response?.session_id ?? null, result: response?.result ?? null, reportedModels, failure };
+  return { id: response?.session_id ?? null, result: response?.result ?? null, reportedModels, failure, raw };
 }
 
-function parseCodex(run) {
-  const events = run.stdout.split("\n").flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } });
+// The Codex output is kept whole, because `raw.stdout` reports it.
+function createCodexCollector() {
+  const chunks = [];
+  return { write: chunk => chunks.push(chunk), end: () => {}, output: () => Buffer.concat(chunks).toString("utf8") };
+}
+
+function parseCodex(run, stdout) {
+  const events = stdout.split("\n").map(parseJson);
   const last = type => events.findLast(event => event?.type === type);
   const message = events.findLast(event => event?.type === "item.completed" && event.item?.type === "agent_message" && event.item.phase !== "commentary");
   const result = message?.item.text?.trim() ? message.item.text : null;
   const failed = last("turn.failed");
   // "error" events can be transient retries; the exit code and final turn event decide the outcome.
   let failure = run.exitCode !== 0 || failed || !last("turn.completed")
-    ? { type: failed || last("error") ? "cli_error" : "no_result", message: failed?.error?.message || last("error")?.message || run.stderr || run.stdout }
+    ? { type: failed || last("error") ? "cli_error" : "no_result", message: failed?.error?.message || last("error")?.message || run.stderr || stdout }
     : null;
   if (!failure && result === null) failure = { type: "no_result", message: "The turn completed without a final agent message" };
-  return { id: last("thread.started")?.thread_id ?? null, result, reportedModels: null, failure };
+  return { id: last("thread.started")?.thread_id ?? null, result, reportedModels: null, failure, raw: stdout };
 }
 
 async function runRole(role, flags, cwd, context) {
@@ -359,8 +538,11 @@ async function runRole(role, flags, cwd, context) {
   const assignedSessionId = choice.provider === "claude" && role !== "review" && !flags.resume ? randomUUID() : null;
   const args = buildArgs(role, choice.provider, choice.model, flags.resume, assignedSessionId);
   const before = role === "worker" ? null : treeState(cwd);
-  const run = await execute(binary.path, args, cwd, prompt, timeout);
-  const parsed = choice.provider === "claude" ? parseClaude(run, choice.model) : parseCodex(run);
+  const progress = flags.quiet || flags["no-progress"] ? null : createProgress(role, choice.provider, choice.model, cwd);
+  const startedAt = performance.now();
+  const collector = choice.provider === "claude" ? createClaudeCollector() : createCodexCollector();
+  const run = await execute(binary.path, args, cwd, prompt, timeout, progress ? [collector, progress] : [collector]);
+  const parsed = choice.provider === "claude" ? parseClaude(run, collector.output(), choice.model) : parseCodex(run, collector.output());
   let changes = null;
   let snapshotError = null;
   if (before) {
@@ -390,6 +572,8 @@ async function runRole(role, flags, cwd, context) {
   } else if (!failure && violations.length) {
     failure = { type: "working_tree_changed", message: `Changed during the ${role} run: ${violations.map(change => change.path).join(", ")}` };
   }
+  const ending = `exit ${run.exitCode ?? run.signal}, ${((performance.now() - startedAt) / 1000).toFixed(1)}s`;
+  progress?.finish(failure ? `failed (${failure.type}, ${ending})` : `done (${ending})`);
   return {
     ok: !failure,
     role,
@@ -410,7 +594,7 @@ async function runRole(role, flags, cwd, context) {
     diff: diff?.summary ?? null,
     reportedModels: parsed.reportedModels,
     result: parsed.result,
-    raw: { stdout: run.stdout, stderr: run.stderr },
+    raw: { stdout: parsed.raw, stderr: run.stderr },
   };
 }
 
@@ -422,7 +606,8 @@ async function main(context) {
       allowPositionals: true,
       options: {
         provider: text, model: text, cwd: text, resume: text, prompt: text, "prompt-file": text, timeout: text, base: text,
-        path: { type: "string", multiple: true }, diff: { type: "boolean" }, help: { type: "boolean", short: "h" },
+        path: { type: "string", multiple: true }, diff: { type: "boolean" },
+        quiet: { type: "boolean" }, "no-progress": { type: "boolean" }, help: { type: "boolean", short: "h" },
       },
     });
   } catch (error) {
