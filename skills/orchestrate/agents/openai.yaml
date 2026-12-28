@@ -1,0 +1,3 @@
+interface:
+  display_name: "tto-orchestrate"
+  short_description: "Claude와 Codex CLI를 지휘해 계획부터 PR 리뷰까지 진행"

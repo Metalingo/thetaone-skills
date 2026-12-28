@@ -1,5 +1,9 @@
 {
   "name": "thetaone-skills",
   "private": true,
-  "scripts": { "validate": "bun scripts/validate.ts" }
+  "scripts": {
+    "validate": "bun scripts/validate.ts",
+    "sync": "bun scripts/sync.ts",
+    "test": "bun test scripts/"
+  }
 }
