@@ -161,7 +161,9 @@ function discover(provider) {
 // --- Git --------------------------------------------------------------------
 
 function git(cwd, args) {
-  return spawnSync("git", ["--no-optional-locks", ...args], { cwd, encoding: "utf8", maxBuffer: 1 << 30 });
+  return spawnSync("git", ["--no-optional-locks", ...args], {
+    cwd, encoding: "utf8", maxBuffer: 1 << 30, env: { ...process.env, LC_ALL: "C" }, // treeState matches an English message.
+  });
 }
 
 function gitOutput(cwd, args, okStatuses = [0]) {
@@ -176,9 +178,14 @@ const DIFF = ["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
 const splitNul = text => text.split("\0").filter(Boolean);
 
 // Snapshot HEAD, the index, and every changed or untracked path. Ignored files are not covered.
+// Returns null only outside a repository. Any other Git failure throws, so an unchecked run cannot pass.
 function treeState(cwd) {
   const top = git(cwd, ["rev-parse", "--show-toplevel"]);
-  if (top.status !== 0) return null;
+  // "not a git repository: <path>" (no parenthesis) means a broken worktree link, not a plain directory.
+  if (top.status === 128 && top.stderr.includes("not a git repository (or any")) return null;
+  if (top.status !== 0) {
+    throw new ConfigError(`Cannot check the working tree: git rev-parse failed: ${top.error?.message || top.stderr.trim() || `exit ${top.status}`}`);
+  }
   const root = top.stdout.trim();
   const state = new Map([
     ["HEAD", git(root, ["rev-parse", "HEAD"]).stdout],

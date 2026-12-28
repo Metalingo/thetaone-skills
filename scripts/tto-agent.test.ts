@@ -180,6 +180,33 @@ test("a failed snapshot after the run keeps the run output", () => {
   }
 });
 
+test("a Git failure before the run stops plan and review without starting the CLI", () => {
+  const marker = join(home, "cli-started");
+  const ok = claudeJson({ is_error: false, result: "ok", modelUsage: { "claude-a-1": {} } });
+  fake(join(bin, "claude"), "9.0.0", `touch ${marker}; ${ok}`);
+  const attempt = (role: string, env = {}, extra: string[] = []) => run([role, "--provider", "claude", "--model", "claude-a-1", "--prompt", "x", ...extra], env);
+  const failsClosed = (message: string, env = {}, roles = [["plan"], ["review"], ["review", "--diff"]]) => {
+    for (const [role, ...extra] of roles) {
+      const { status, json } = attempt(role, env, extra);
+      expect(status).toBe(2);
+      expect(json).toMatchObject({ ok: false, role, provider: "claude", model: "claude-a-1", error: { type: "config_error" } });
+      expect(json.error.message).toContain(message);
+    }
+    expect(existsSync(marker)).toBe(false);
+  };
+  failsClosed("git rev-parse", { PATH: bin }); // Git is not installed; Bun and Node word this differently.
+  writeFileSync(join(bin, "git"), "#!/bin/sh\necho 'fatal: detected dubious ownership in repository' >&2\nexit 128\n", { mode: 0o755 });
+  failsClosed("dubious ownership");
+  writeFileSync(join(bin, "git"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  failsClosed("failed", {}, [["plan"], ["review"]]);
+  rmSync(join(bin, "git"));
+  rmSync(join(repo, ".git"), { recursive: true });
+  writeFileSync(join(repo, ".git"), "gitdir: /nonexistent\n"); // A broken worktree link.
+  failsClosed("not a git repository: /nonexistent");
+  rmSync(join(repo, ".git"));
+  for (const role of ["plan", "review"]) expect(attempt(role).json).toMatchObject({ ok: true, treeUnchanged: null }); // A plain directory.
+});
+
 test("errors after resolution name the role, provider, and model", () => {
   const { status, json } = run(["worker", "--model", "claude-a-1", "--prompt", "x"], { TTO_CLAUDE_BIN: join(bin, "missing") });
   expect(status).toBe(2);
