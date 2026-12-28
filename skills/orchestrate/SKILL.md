@@ -39,6 +39,21 @@ Each new session knows only its prompt. Give it the ticket link, acceptance crit
 
 Runs can take a long time. Run the helper in the background when your environment limits command duration, and do not start a second worker in the same worktree. Stopping the helper also stops its session; use `assignedSessionId` or `sessionId` to resume an interrupted Claude session.
 
+### Progress reporting (heartbeat)
+
+While a role runs, the helper writes one short line to stderr for each session start, tool call, and outcome. Stdout still holds only the final JSON object, so capture the two streams separately; never combine them with `2>&1`. Write both files outside the worktree, because new files in the repository make a `review` run fail with `working_tree_changed`. For example, add `>"${TMPDIR:-/tmp}/tto-result.json" 2>"${TMPDIR:-/tmp}/tto-progress.log"`, with different names for concurrent runs. Pass `--quiet` (or `--no-progress`) only when nobody reads stderr.
+
+```text
+[14:03:12] worker(<model>) Edit src/app.ts
+[14:03:40] worker(<model>) Bash: bun run test
+```
+
+- During `plan`, `worker`, and `review` runs, set a short notification or check interval of about 60–90 seconds.
+- At each check, read the latest progress lines and relay a 1–2 line factual update: the stage, elapsed time, and current tool, file, or command.
+- Do not interrupt, prompt, or restart the session to get a status. Do not guess at progress, remaining time, or results.
+- If there is no new line, say so and give the time of the last one. Silence is not evidence of a stall: long commands and model reasoning print nothing, and a Claude reviewer has no tools to report.
+- Progress lines are not results. Judge the outcome only from the final JSON. Redaction in these lines is best effort, so apply the confidentiality rule below before you relay them.
+
 ## Stages
 
 Invoking this skill for a ticket requests the whole workflow through PR review; honor narrower requests and project approval rules. Do not add approval gates between stages. Skip a stage whose outcome already exists: for example, start at stage 3 when given a clear issue. Merge and deployment are outside this workflow.
@@ -62,7 +77,7 @@ This repair loop covers only the local diff before a PR exists. After stage 7, r
 
 ## Handle failures
 
-The helper prints one JSON object with `ok`, `error`, `exitCode`, `sessionId` or `threadId`, `result`, and the `raw` output. Exit code 1 is a failed run; 2 is a usage or configuration error. Judge success by `ok`, never by a CLI's `subtype` or by encouraging text.
+The helper prints one JSON object with `ok`, `error`, `exitCode`, `sessionId` or `threadId`, `result`, and the `raw` output. For Claude, `raw.stdout` holds the final result event, not the whole event stream. Exit code 1 is a failed run; 2 is a usage or configuration error. Judge success by `ok`, never by a CLI's `subtype` or by encouraging text.
 
 When a model or CLI fails, report the failed model ID and raw error verbatim, and stop that stage. Do not switch models, providers, or roles unless the user or configuration says so. Preserve completed work and the session ID.
 
