@@ -1,6 +1,6 @@
 # Thetaone Skills
 
-AI에게 개발을 맡길 때 사용하는 7가지 작업 지침입니다. 막연한 요청을 구체화하고, 기능을 만들고, 배포 후 제대로 동작하는지 확인하도록 돕습니다.
+AI에게 개발을 맡길 때 사용하는 9가지 작업 지침입니다. 막연한 요청을 구체화하고, 기능을 만들고, 배포 후 제대로 동작하는지 확인하도록 돕습니다.
 
 **지금 필요한 스킬 하나부터 사용하세요.** 모든 단계를 순서대로 거칠 필요는 없습니다. 에이전트가 코드와 문서를 확인하고, 여러분의 판단이 필요한 부분은 질문합니다.
 
@@ -15,6 +15,8 @@ AI에게 개발을 맡길 때 사용하는 7가지 작업 지침입니다. 막�
 | 요청대로 만들었는지, 문제가 없는지 검토하고 싶어요 | `review-pr` |
 | 배포한 기능이 실제로 잘 동작하는지 확인하고 싶어요 | `verify` |
 | AI의 설명이 어려워요. 쉽게 설명해 주세요 | `ste-explain` |
+| 커밋하기 전에 다른 모델의 비판적인 검토를 받고 싶어요 | `cross-review` |
+| Antigravity에서 Claude와 Codex에 작업 전체를 맡기고 싶어요 | `orchestrate` |
 
 아래 예시처럼 **스킬 이름과 원하는 일**을 함께 말하면 됩니다. 설치 방법은 [설치하기](#설치하기)를 참고하세요.
 
@@ -30,7 +32,13 @@ AI에게 개발을 맡길 때 사용하는 7가지 작업 지침입니다. 막�
 implement → smart-commit(커밋·push·PR) → review-pr(PR 코멘트 게시)
 ```
 
-배포가 끝나면 `verify`로 실제 동작을 확인합니다. `create-linear-issue`, `smart-commit`, `review-pr`은 각각 단독으로 사용할 수도 있습니다. 단독 호출하면 해당 작업을 마치고 결과를 보고합니다.
+여러 모델에게 나누어 맡기려면 `orchestrate`를 사용합니다. 구현과 커밋 사이에 다른 모델의 검토가 추가됩니다. 한 에이전트로 구현하면서 검토만 추가로 받으려면 커밋하기 전에 `cross-review`를 호출하세요.
+
+```text
+clarify → create-linear-issue → implement → cross-review → (필요하면 수정) → smart-commit → review-pr
+```
+
+배포가 끝나면 `verify`로 실제 동작을 확인합니다. `create-linear-issue`, `cross-review`, `smart-commit`, `review-pr`은 각각 단독으로 사용할 수도 있습니다. 단독 호출하면 해당 작업을 마치고 결과를 보고합니다.
 
 ## 스킬별 사용 예시
 
@@ -92,6 +100,44 @@ Linear 이슈 같은 기존 작업 티켓을 전달하면 **계획·구현·테�
 
 다른 스킬도 설명이나 질문을 할 때 이 스킬을 함께 사용합니다. [스킬 지침](skills/ste-explain/SKILL.md)
 
+### cross-review · 커밋 전에 다른 모델에게 검토받기
+
+> “cross-review로 지금 변경한 내용을 다른 모델에게 검토받아줘.”
+
+커밋하지 않은 변경이나 설계안을 다른 모델이 **읽기 전용**으로 검토합니다. 지적 사항은 심각도, 파일·줄 근거, 발생 조건으로 정리하고, 각 지적이 사실인지 코드와 대조하여 판정합니다. 코드를 수정하거나 GitHub에 게시하지는 않습니다.
+
+변경 내용은 리뷰 모델의 제공사로 전송됩니다. 새로 만든 파일도 포함되므로, 관련 없거나 민감한 파일이 있으면 검토할 경로를 지정하세요. PR을 검토하려면 `review-pr`을 사용하세요. [스킬 지침](skills/cross-review/SKILL.md)
+
+### orchestrate · 여러 모델에게 작업 흐름 전체를 맡기기
+
+> “orchestrate로 이 이슈를 구현부터 PR 리뷰까지 진행해줘: [이슈 링크]”
+
+Antigravity 같은 에이전트가 지휘를 맡고, 실제 작업은 Claude CLI와 Codex CLI가 기존 스킬로 수행합니다. MCP 서버를 추가하거나 Desktop 앱 화면을 조작하지 않습니다. 이미 끝난 단계는 건너뛰고, 교차 리뷰 후 수정은 최대 2회까지만 반복합니다. 머지와 배포는 하지 않습니다.
+
+| 역할 | 맡는 일 | 권한 |
+| --- | --- | --- |
+| `plan` | 문제 정리, Linear 이슈 등록 | 코드를 읽고 연결된 도구를 사용합니다. 편집 도구는 사용할 수 없습니다. |
+| `worker` | 구현, 수정, 커밋, PR 생성 | **권한 확인 없이** 파일을 수정하고 명령을 실행합니다. 세션을 이어서 사용합니다. |
+| `review` | 교차 리뷰, PR 리뷰 | 읽기 전용입니다. |
+
+`worker`의 권한은 작업 폴더 안으로 제한되지 않습니다. 신뢰하는 저장소의 별도 worktree에서 사용하세요. [스킬 지침](skills/orchestrate/SKILL.md)
+
+#### 역할별 모델 바꾸기
+
+두 스킬은 macOS에서 동작하며, Node.js 22 이상과 로그인된 `claude`·`codex` CLI가 필요합니다. CLI는 `PATH`와 Desktop 앱에서 찾아 가장 높은 버전을 사용합니다. 기본 모델은 각 스킬의 [`models.json`](skills/orchestrate/models.json)에 있고, 역할은 `plan`, `worker`, `review`입니다. 위에 있는 설정이 우선합니다.
+
+1. 실행 플래그: `--provider`, `--model`
+2. 환경 변수 `TTO_<역할>_PROVIDER`, `TTO_<역할>_MODEL`(예: `TTO_REVIEW_MODEL`) → 프로젝트의 `.tto/models.json` → 사용자의 `~/.config/tto/models.json`
+3. 스킬에 포함된 `models.json`
+
+설정 파일에는 바꿀 역할만 적으면 됩니다.
+
+```json
+{ "review": { "provider": "claude", "model": "<모델 ID>" } }
+```
+
+provider를 바꿀 때는 모델도 함께 지정하세요. 빈 환경 변수나 잘못된 설정은 건너뛰지 않고 오류로 처리합니다. 모델 호출이 실패하면 다른 모델로 대체하지 않고 오류를 그대로 보고합니다. 실행 파일을 직접 지정하려면 `TTO_CLAUDE_BIN`, `TTO_CODEX_BIN`을 사용합니다.
+
 ## 설치하기
 
 사용하는 에이전트에 맞춰 **한 가지 방식**을 선택하세요. 같은 스킬을 두 방식으로 설치하면 중복될 수 있습니다.
@@ -108,7 +154,7 @@ cd ~/thetaone-skills
 python3 scripts/install-codex-test.py
 ```
 
-이미 저장소가 있다면 해당 폴더에서 마지막 명령만 실행하세요. 7개 스킬을 사용자 폴더 `~/.agents/skills/tto-*`에 설치하며, 원본과 기존 스킬은 변경하지 않습니다. 스킬 내부의 연결도 테스트 이름으로 바꿉니다. 같은 이름의 설치본이 이미 있으면 덮어쓰지 않고 중단합니다.
+이미 저장소가 있다면 해당 폴더에서 마지막 명령만 실행하세요. 9개 스킬을 사용자 폴더 `~/.agents/skills/tto-*`에 설치하며, 원본과 기존 스킬은 변경하지 않습니다. 스킬 내부의 연결도 테스트 이름으로 바꿉니다. 같은 이름의 설치본이 이미 있으면 덮어쓰지 않고 중단합니다.
 
 다음 대화에서 `$tto-clarify`, `$tto-implement`처럼 선택하세요. 목록에 보이지 않으면 Codex를 재시작하세요.
 
@@ -126,7 +172,7 @@ $tto-implement 이 이슈를 작업해줘: [이슈 링크]
 npx skills@latest add Metalingo/thetaone-skills
 ```
 
-안내에 따라 설치할 스킬과 에이전트를 선택하세요. 스킬 간 연결 기능도 사용하려면 7개를 함께 설치하는 편이 간편합니다. 기존에 같은 이름의 스킬이 있다면 교체할지 먼저 확인하세요.
+안내에 따라 설치할 스킬과 에이전트를 선택하세요. 스킬 간 연결 기능도 사용하려면 9개를 함께 설치하는 편이 간편합니다. 기존에 같은 이름의 스킬이 있다면 교체할지 먼저 확인하세요.
 
 <details>
 <summary>선택 설치와 업데이트</summary>
@@ -137,6 +183,8 @@ npx skills@latest add Metalingo/thetaone-skills
 npx skills@latest add Metalingo/thetaone-skills --list
 npx skills@latest add Metalingo/thetaone-skills --skill clarify --agent codex
 ```
+
+`cross-review`와 `orchestrate`는 실행 헬퍼를 포함하므로 하나만 설치해도 헬퍼가 동작합니다. 다만 `orchestrate`는 각 단계에서 다른 스킬을 사용하므로 9개를 함께 설치하는 편이 좋습니다.
 
 여러 프로젝트에서 사용하려면 `--global`을 추가합니다. Bun 사용자는 `npx` 대신 `bunx`로 실행할 수 있습니다.
 
@@ -160,7 +208,7 @@ Claude Code 대화창에서 차례로 실행합니다.
 /plugin install tto@thetaone
 ```
 
-7개 스킬이 한 번에 설치됩니다. 설치 후 새 세션에서 `/tto:clarify`처럼 호출하세요. 기존 `thetaone-skills@thetaone` 사용자는 marketplace를 업데이트한 뒤 기존 플러그인을 제거하고 `tto@thetaone`을 설치하세요.
+9개 스킬이 한 번에 설치됩니다. 설치 후 새 세션에서 `/tto:clarify`처럼 호출하세요. 기존 `thetaone-skills@thetaone` 사용자는 marketplace를 업데이트한 뒤 기존 플러그인을 제거하고 `tto@thetaone`을 설치하세요.
 
 <details>
 <summary>플러그인 업데이트</summary>
@@ -176,7 +224,7 @@ claude plugin update tto@thetaone
 
 ## 사용 전에 알아둘 점
 
-스킬은 AI에게 작업 방법을 알려주는 지침입니다. 설치만으로 Linear나 배포·로그 조회 도구가 연결되지는 않습니다. 도구 접근이나 프로젝트 설정이 필요하다는 안내를 받으면 프로젝트 담당자와 확인하세요. 근거를 확보할 수 없는 검증은 **검증 불가**로 보고합니다.
+스킬은 AI에게 작업 방법을 알려주는 지침입니다. 설치만으로 Linear나 배포·로그 조회 도구가 연결되거나 `claude`·`codex` CLI에 로그인되지는 않습니다. 도구 접근이나 프로젝트 설정이 필요하다는 안내를 받으면 프로젝트 담당자와 확인하세요. 근거를 확보할 수 없는 검증은 **검증 불가**로 보고합니다.
 
 현재는 초기 버전입니다. 파일 형식과 설치는 확인했지만, 실제 작업에서의 판단 품질은 계속 검증해야 합니다. 공개 marketplace는 이 GitHub 저장소에서 직접 제공하며, Anthropic 공식 디렉터리에 등재된 상태는 아닙니다.
 
@@ -198,14 +246,18 @@ claude plugin update tto@thetaone
 
 공통 지침은 `skills/`에서 관리하고, 프로젝트별 명령은 해당 프로젝트 문서에 둡니다. 선택 설치로 필요한 스킬이 없으면 에이전트가 이를 알리고 가능한 대체 절차나 다음 작업에 필요한 정보를 제공합니다. 이미 허용한 작업 범위와 프로젝트의 승인 규칙을 따릅니다.
 
-스킬 수정 후 파일 형식과 플러그인 구성을 확인합니다.
+`orchestrate`와 `cross-review`는 각각 단독으로 설치할 수 있도록 실행 헬퍼와 `models.json`을 따로 포함합니다. `skills/orchestrate/`에 있는 원본을 수정한 뒤 `bun run sync`로 복사하세요.
+
+스킬 수정 후 아래 명령으로 확인합니다.
 
 ```sh
-bun run validate
-claude plugin validate .
+bun run sync                # 헬퍼와 models.json을 cross-review로 복사
+bun run validate            # 스킬 형식, models.json, 두 사본의 일치 여부 검사
+bun run test                # 가짜 CLI로 헬퍼 검사(실제 모델을 호출하지 않음)
+claude plugin validate .    # Claude 플러그인 구성 검사
 ```
 
-이 명령은 에이전트의 실제 작업 품질을 검사하지 않습니다. 동작 변경은 대표적인 작업 사례로 별도 평가하세요.
+이 명령들은 에이전트의 실제 작업 품질을 검사하지 않습니다. 동작 변경은 대표적인 작업 사례로 별도 평가하세요.
 
 Claude 플러그인 버전은 `.claude-plugin/plugin.json`에서 관리합니다. 플러그인 변경을 배포할 때 버전을 올리고, 검증·커밋·push 후 같은 커밋에 릴리스 태그를 붙입니다. 특정 버전을 설치하려면 실제로 배포된 태그의 GitHub tree URL을 skills CLI에 전달합니다.
 
